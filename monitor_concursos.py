@@ -182,6 +182,7 @@ def extrair_itens(conteudo, fonte):
 def coletar():
     """Coleta todas as fontes. A falha de uma não interrompe as demais."""
     itens = {}
+    falhas = []
     for fonte in FONTES:
         try:
             resposta = requests.get(fonte, headers=HEADERS, timeout=TIMEOUT, verify=False)
@@ -189,11 +190,13 @@ def coletar():
             encontrados = extrair_itens(resposta.content, fonte)
         except Exception as erro:
             print(f"[ERRO] {fonte}: {erro}")
+            print(f"::warning::Fonte não lida: {fonte}")
+            falhas.append(fonte)
             continue
         print(f"[OK]   {fonte}: {len(encontrados)} itens")
         for item in encontrados:
             itens.setdefault(item["chave"], item)
-    return list(itens.values())
+    return list(itens.values()), falhas
 
 
 # Documentos que costumam vir junto do edital, mas não são ele.
@@ -287,6 +290,12 @@ def formatar_alerta(item):
     )
 
 
+def formatar_falhas(fontes):
+    """Lista as fontes que não puderam ser lidas, para conferência manual."""
+    linhas = "\n".join(f"• {html.escape(fonte)}" for fonte in fontes)
+    return f"⚠️ <b>Não consegui ler estas fontes. Confira manualmente:</b>\n{linhas}"
+
+
 def salvar_estado(vistos):
     ARQUIVO_ESTADO.write_text(
         json.dumps(sorted(vistos), indent=2, ensure_ascii=False) + "\n",
@@ -295,8 +304,11 @@ def salvar_estado(vistos):
 
 
 def main():
-    itens = coletar()
+    itens, sem_leitura = coletar()
+    aviso = f"\n\n{formatar_falhas(sem_leitura)}" if sem_leitura else ""
     if not itens:
+        if sem_leitura:
+            enviar_telegram(formatar_falhas(sem_leitura))
         print("[ERRO] Nenhum item coletado; estado mantido como está.")
         return 1
 
@@ -305,6 +317,7 @@ def main():
             "✅ <b>Monitor de concursos ativado</b>\n\n"
             f"{len(itens)} links salvos como base. "
             "A partir de agora você receberá apenas as novidades."
+            f"{aviso}"
         )
         if not confirmado:
             return 1
@@ -327,6 +340,10 @@ def main():
             vistos.add(item["chave"])
         else:
             falhas += 1
+
+    # Só junto de novidades, para não repetir o aviso duas vezes por dia.
+    if sem_leitura:
+        enviar_telegram(formatar_falhas(sem_leitura))
 
     salvar_estado(vistos)
     if len(novos) > MAX_ALERTAS:
