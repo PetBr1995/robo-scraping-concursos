@@ -196,6 +196,47 @@ def coletar():
     return list(itens.values())
 
 
+# Documentos que costumam vir junto do edital, mas não são ele.
+NAO_E_EDITAL = re.compile(r"retificac|resultado|gabarito|convocac|homologac|apostila")
+
+
+def buscar_edital(link):
+    """Procura os PDFs de edital na página do item (até 3).
+
+    Só considera links diretos para PDF. Downloads protegidos por CAPTCHA
+    (caso do PCI Concursos) ficam de fora.
+    """
+    if urlsplit(link).path.lower().endswith(".pdf"):
+        return []
+    try:
+        resposta = requests.get(link, headers=HEADERS, timeout=TIMEOUT, verify=False)
+        resposta.raise_for_status()
+        sopa = BeautifulSoup(resposta.content, "html.parser")
+    except Exception as erro:
+        print(f"[ERRO] edital em {link}: {erro}")
+        return []
+
+    ano_minimo = time.localtime().tm_year - 1
+    encontrados = []
+    for tag in sopa.find_all("a", href=True):
+        url = urldefrag(urljoin(resposta.url, tag["href"].strip())).url
+        partes = urlsplit(url)
+        if partes.scheme not in ("http", "https") or not partes.path.lower().endswith(".pdf"):
+            continue
+        arquivo = partes.path.rsplit("/", 1)[-1]
+        nome = normalizar(f"{tag.get_text(' ', strip=True)} {tag.get('title', '')} {arquivo}")
+        if "edital" not in nome or NAO_E_EDITAL.search(nome):
+            continue
+        anos = [int(ano) for ano in re.findall(r"(?<!\d)20\d\d(?!\d)", nome)]
+        if anos and max(anos) < ano_minimo:
+            continue
+        if url not in encontrados:
+            encontrados.append(url)
+
+    # Muitos editais na mesma página indicam uma lista, sem como saber qual é o certo.
+    return encontrados if len(encontrados) <= 3 else []
+
+
 def enviar_telegram(mensagem):
     """Envia a mensagem. Sem credenciais, apenas imprime no console."""
     token = os.environ.get("TELEGRAM_TOKEN")
@@ -230,10 +271,17 @@ def enviar_telegram(mensagem):
 
 def formatar_alerta(item):
     destaque = "🔥 <b>[ÁREA TI]</b>\n" if item["area_ti"] else ""
+    editais = item.get("editais", [])
+    edital = "".join(
+        f"📄 <a href='{html.escape(url)}'>Baixar edital"
+        f"{f' {numero}' if len(editais) > 1 else ''} (PDF)</a>\n"
+        for numero, url in enumerate(editais, 1)
+    )
     return (
         f"{EMOJIS[item['status']]} <b>{item['status']} — Concurso Detectado!</b>\n"
         f"{destaque}\n"
         f"📌 <b>Título:</b> {html.escape(item['titulo'][:300])}\n"
+        f"{edital}"
         f"🔗 <a href='{html.escape(item['link'])}'>Acessar edital / notícia</a>\n"
         f"🌐 <i>Fonte: {html.escape(item['fonte'])}</i>"
     )
@@ -273,6 +321,8 @@ def main():
     novos.sort(key=lambda item: not item["area_ti"])
     falhas = 0
     for item in novos[:MAX_ALERTAS]:
+        if item["status"] == "ABERTO":
+            item["editais"] = buscar_edital(item["link"])
         if enviar_telegram(formatar_alerta(item)):
             vistos.add(item["chave"])
         else:
